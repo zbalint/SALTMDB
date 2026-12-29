@@ -27,6 +27,28 @@ from saltmdb.mcp import tools
 from saltmdb.mcp.identity import SESSION_IDENTITY
 
 
+_MODULE_TMP: tempfile.TemporaryDirectory[str] | None = None
+_MODULE_ENV_PATCH = None
+
+
+def setUpModule() -> None:
+    global _MODULE_TMP, _MODULE_ENV_PATCH
+    _MODULE_TMP = tempfile.TemporaryDirectory(prefix="writer-stall-module-")
+    module_db = str(Path(_MODULE_TMP.name) / "module.db")
+    _MODULE_ENV_PATCH = patch.dict(os.environ, {"SALTMDB_DB_PATH": module_db})
+    _MODULE_ENV_PATCH.start()
+
+
+def tearDownModule() -> None:
+    global _MODULE_TMP, _MODULE_ENV_PATCH
+    if _MODULE_ENV_PATCH is not None:
+        _MODULE_ENV_PATCH.stop()
+        _MODULE_ENV_PATCH = None
+    if _MODULE_TMP is not None:
+        _MODULE_TMP.cleanup()
+        _MODULE_TMP = None
+
+
 def _run_with_deadline(fn, timeout: float = 2.0):
     """Run ``fn`` on a daemon thread and join with a deadline, returning its value or raising."""
     box: list[object] = []
@@ -212,7 +234,10 @@ class WriterStallCoordinatorTests(unittest.TestCase):
                 self.assertLogs("saltmdb.daemon.db_write_coordinator", level="WARNING") as logs,
             ):
                 fut = self.coordinator.submit("be_job", lambda _c: "late", wait=False)
-                pending = settle_best_effort(self.coordinator, fut, "be_job")
+                pending = _run_with_deadline(
+                    lambda: settle_best_effort(self.coordinator, fut, "be_job"),
+                    timeout=1.5,
+                )
                 self.assertIs(pending, fut)
                 release.set()
                 holder.result(timeout=3.0)
@@ -231,6 +256,9 @@ class WriterStallServerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.tmp.name) / "server.db")
+        self._env_patch = patch.dict(os.environ, {"SALTMDB_DB_PATH": self.db_path})
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         conn = init_db(self.db_path)
         conn.close()
         self.coordinator = DbWriteCoordinator(self.db_path)
@@ -451,8 +479,13 @@ class WriterStallServerTests(unittest.TestCase):
             done.set()
 
         t = threading.Thread(target=_goodbye, daemon=True)
+        rec.closing = False
         t.start()
-        time.sleep(0.05)
+        _wait_until(
+            lambda: rec.closing,
+            timeout=3.0,
+            message="begin_goodbye did not mark record closing",
+        )
         self.assertFalse(done.is_set())
         self.state._release_caller_lease(rec)
         t.join(timeout=2.0)
@@ -491,7 +524,7 @@ class WriterStallServerTests(unittest.TestCase):
                 patch.object(config, "DAEMON_BEST_EFFORT_WRITE_WAIT_S", 0.05),
                 self.assertLogs("saltmdb.daemon.db_write_coordinator", level="WARNING") as logs,
             ):
-                self.state.close_agent_session(60)
+                _run_with_deadline(lambda: self.state.close_agent_session(60), timeout=1.5)
                 self.coordinator.begin_draining()
                 release.set()
                 holder.result(timeout=3.0)
@@ -943,6 +976,9 @@ class WriterStallAmendment1Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.tmp.name) / "amend1.db")
+        self._env_patch = patch.dict(os.environ, {"SALTMDB_DB_PATH": self.db_path})
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         conn = init_db(self.db_path)
         conn.close()
         self.coordinator = DbWriteCoordinator(self.db_path)
@@ -1222,6 +1258,30 @@ class WriterStallAmendment1Tests(unittest.TestCase):
             conn.close()
         self.assertEqual(row[0], "incomplete")
 
+    def test_cancelled_registration_future_refuses_write(self):
+        from saltmdb.daemon.server import _AgentSession
+
+        cancelled_future: Future[None] = Future()
+        cancelled_future.cancel()
+        record = _AgentSession("s-cancelled", "cap-cancelled", registration=cancelled_future)
+        self.state._agent_sessions[26] = record
+        resp = self.state.handle_request(
+            self._tool_req(
+                "log_event",
+                {
+                    "agent_id": "test_agent",
+                    "agent_session_id": "s-cancelled",
+                    "type": "info",
+                    "content": "must not commit on cancelled registration",
+                },
+                "s-cancelled",
+                "cap-cancelled",
+            )
+        )
+        self.assertFalse(resp["ok"], resp)
+        self.assertEqual(resp["error"]["code"], protocol.CALLER_SESSION_INVALID)
+        self.assertEqual(self._count("events"), 0)
+
     def test_reconnect_stale_registration_failure_does_not_refuse_new_write_and_goodbye_drains(
         self,
     ):
@@ -1389,7 +1449,7 @@ class WriterStallAmendment1Tests(unittest.TestCase):
                 sess = daemon_client.SessionConnection(
                     self.db_path, session_id="s-adapter-ok", cwd="/w", agent_id="test_agent"
                 )
-                sess.open()
+                _run_with_deadline(sess.open, timeout=1.5)
                 _, cap = sess.session_metadata
                 assert cap is not None
                 t, box, err = self._call_log_event_in_thread(
@@ -1446,7 +1506,7 @@ class WriterStallAmendment1Tests(unittest.TestCase):
                 sess = daemon_client.SessionConnection(
                     self.db_path, session_id="s-adapter-fail", cwd="/w", agent_id="test_agent"
                 )
-                sess.open()
+                _run_with_deadline(sess.open, timeout=1.5)
                 _, cap = sess.session_metadata
                 assert cap is not None
                 t, _box, err = self._call_log_event_in_thread(
