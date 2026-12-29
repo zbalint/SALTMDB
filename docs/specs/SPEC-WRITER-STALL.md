@@ -177,3 +177,60 @@ an `Event`; shorten the two constants by patching them. No test sleeps for a rea
 | `CALLER_SESSION_INVALID` makes the adapter reconnect and resend once | `daemon/client.py` `_response_requests_retry` | read |
 | The sweep's condition is: pending, and the session ended or the trace older than 3600 s | `trace_service.py` `_sweep_abandoned_traces` | read |
 | A test pins `("record_agent_session", "foreground", True)` and must change to `False` | `tests/test_daemon_server.py:122` | read |
+
+## Amendment 1: no write commits for a session whose registration failed
+
+Owner decision (2026-12-29). Supersedes D3a's "a call already accepted is not undone" for writes.
+
+**Why.** A write accepted under a provisional capability is queued behind the registration. If the
+registration then fails, D3a still lets that write commit with no session row, so the session is
+missing from the viewer and the handover digest.
+
+**D7.** A tool write is checked on the writer thread, when its job starts: if the caller's
+registration job failed or was cancelled, the job runs nothing and the daemon answers
+`CALLER_SESSION_INVALID`. The adapter's existing path then says hello again and resends once. The
+FIFO lane guarantees the registration has finished by then. The check reads the registration
+`Future` itself, so it does not depend on callback order. Each session record holds its own future,
+so a reconnect is judged by the new one only.
+
+Only `tool:…` jobs are checked. The read-side `trace-sweep:…` cleanup (not attributed to the
+caller), session open, touch and close, and telemetry are exempt. A job the daemon cancels while
+draining never runs and keeps its shutdown error.
+
+**Changes** (`daemon/server.py` only; `dispatch.py` stays untouched):
+- `_AgentSession` gains `registration: Future | None`, set to what `settle_best_effort` returns (the
+  pending future, else `None`).
+- A new exception type for the refused write.
+- `_handle_tool_call`: when the caller record's `registration` is not `None`, finished or not (a failure can land between
+  lease and dispatch), pass `dispatch_tool` a
+  thin wrapper around the coordinator. Its `submit` wraps only jobs labelled `tool:…` with the check
+  and passes `priority` and `wait` on; every other attribute delegates to the coordinator. Capture that future from the record itself, never from `closing` or a new lookup. Raise the new
+  exception before calling the job's function, only for a failed or cancelled future. Catch it
+  inside the existing lease `try`/`finally`, before the outer handler turns it into
+  `INTERNAL_ERROR`, and return the `CALLER_SESSION_INVALID` error response. With `registration`
+  `None` the coordinator is passed as now. `submit` keeps its defaults.
+- D3a's revocation callback stays: it rejects calls that arrive after the failure.
+
+Not covered: background telemetry rows, and calls that carry no caller session (CLI).
+
+**Acceptance** (added to section 5; same held-writer and deadline rules):
+11. Write queued, registration then succeeds: the write commits once.
+12. Write queued, registration then fails: nothing commits, the response is
+    `CALLER_SESSION_INVALID`, and `store_memory` and `log_event` are both covered.
+13. Through the adapter client: that refused write is resent once after a new hello and commits once
+    with a session row. The second registration is held past the best-effort bound (an early failure rejects hello
+    instead); its refusal reaches the caller and commits nothing.
+14. After a reconnect, a stale registration's failure does not refuse the new record's writes, and
+    goodbye with that write outstanding still drains and closes.
+15. A failure that lands after the lease is taken and before dispatch still refuses the write.
+16. Mutation: removing the execution-time check fails item 12; checking only an unfinished future
+    fails item 15.
+
+**Claims about existing code**
+
+| Claim | Where | Verified how |
+| --- | --- | --- |
+| Every mutating tool is submitted with a label starting `tool:` | `daemon/dispatch.py` `_dispatch_tool_inner` | read |
+| `dispatch_tool` is given the coordinator by `_handle_tool_call` | `daemon/server.py` | read |
+| `CALLER_SESSION_INVALID` is retried once after a forced reconnect, for reads and writes | `daemon/client.py` `_response_requests_retry` | read |
+| Future done-callbacks and results are set on the writer thread before the next job starts | `daemon/db_write_coordinator.py` `_execute_job` | read |
