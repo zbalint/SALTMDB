@@ -2,14 +2,16 @@
 
 Ready-to-use, copy-and-register hook scripts and harness configuration templates that automate
 **SALTMDB** operations across AI agent environments (**Claude Code**, **Google Antigravity CLI**,
-and **GitHub Copilot CLI**). These are shipped, production hooks, not demos — copy the scripts,
+**GitHub Copilot CLI**, and **Mistral Vibe**). These are shipped, production hooks, not demos — copy the scripts,
 merge the config snippet for your harness, and they work.
 
 ## Design principle: agent-agnostic script bodies
 
 Every `saltmdb-*.py` script below has an identical body regardless of which harness runs it. The
-**only** harness-specific artifact is *registration* — the `*-settings-example.json` /
-`copilot-hooks-example.json` snippets that wire a lifecycle event to a script. Mechanism:
+**only** harness-specific artifact is *registration* — the `*-settings-example.json`,
+`copilot-hooks-example.json` and `vibe-hooks-example.toml` snippets that wire a lifecycle event to a
+script. Mistral Vibe also has an adapter, `saltmdb-vibe-hook.py`, because it keeps no readable
+transcript. Mechanism:
 
 - **Input parsing**: every script tries each known field-name alias in turn (`transcript_path` /
   `transcriptPath`, `tool_name` / `toolName` / `tool` / `name`) rather than assuming one
@@ -19,11 +21,11 @@ Every `saltmdb-*.py` script below has an identical body regardless of which harn
   `{"decision":"block",...}`, Copilot's `{"permissionDecision":...}`, and both nested under
   `hookSpecificOutput` too). **This needs empirical per-harness verification** — if you confirm
   or disprove a harness rejects unrecognized keys, please open an issue.
-- **Tool-name vocabulary**: risky-tool matching uses one merged pattern covering all three
-  harnesses' own conventions, not per-harness allowlists.
+- **Tool-name vocabulary**: risky-tool matching uses one merged pattern covering every supported
+  harness's own conventions, not per-harness allowlists.
 - **Not every harness supports every lifecycle event, and that's fine.** `PreCompact` is
   registered natively only in the Claude Code example; Codex's example has no `PreCompact` entry,
-  and the Antigravity/Copilot examples have no such event. The standalone
+  and the Antigravity, Copilot and Mistral Vibe examples have no such event. The standalone
   `saltmdb-pre-compact-sweep.py` is a command entry a harness may invoke as a PreCompact hook:
   it supplies the bounded transcript tail on stdin to `codex exec` or `claude -p`; manual/cron
   runs have no hook stdin or `transcript_path` and do nothing.
@@ -48,8 +50,8 @@ Every `saltmdb-*.py` script below has an identical body regardless of which harn
   copy it alongside the `saltmdb-*.py` scripts, it's not a hook itself.
 
 Transcript readers accept only absolute paths resolved under the harness-owned roots
-`~/.claude/projects`, `~/.codex/sessions`, `~/.copilot/session-state`, and
-`~/.omp/agent/sessions`; `CLAUDE_CONFIG_DIR` and `CODEX_HOME` override their matching roots only
+`~/.claude/projects`, `~/.codex/sessions`, `~/.copilot/session-state`,
+`~/.omp/agent/sessions`, and `~/.saltmdb/hooks/vibe`; `CLAUDE_CONFIG_DIR` and `CODEX_HOME` override their matching roots only
 when set to absolute paths. Reads are limited to 256 MiB, regular files, and UTF-8 replacement
 decoding. A denied or unreadable non-empty path emits one path-free
 `saltmdb hook: transcript path denied or unreadable` trace on stderr per process; empty or missing
@@ -109,7 +111,8 @@ always captures) before enabling these registrations.
 
 Native registration preserves the adapter's trusted `agent_session_id`; where a harness supports
 `mcp_tool` hook entries (Claude Code, Codex) do not replace them with a CLI or standalone Python
-bridge. Copilot CLI has no such entry type, so it alone uses a bridge:
+bridge. Copilot CLI and Mistral Vibe have no such entry type. Vibe captures through
+`saltmdb-vibe-hook.py`; Copilot uses a bridge:
 [`saltmdb-stop-trace-capture.py`](saltmdb-stop-trace-capture.py) on `agentStop` and `sessionEnd`.
 It reads Copilot's transcript (`interactionId` is the turn key), calls the daemon over loopback RPC
 and takes its `agent_session_id` from `~/.saltmdb/copilot_adapter_<copilot pid>.json`, which the MCP
@@ -182,6 +185,7 @@ every body is fully shared).
 | [`codex-settings-example.json`](codex-settings-example.json) | Codex | Native `mcp_tool` settings snippet for the three conversation-trace capture events. |
 | [`antigravity-settings-example.json`](antigravity-settings-example.json) | Antigravity CLI (`agy`) | Settings snippet for `~/.gemini/antigravity-cli/settings.json`: `PreInvocation`, `PreToolUse`. |
 | [`copilot-hooks-example.json`](copilot-hooks-example.json) | GitHub Copilot CLI | Spec template for `.github/hooks/saltmdb.json`: `sessionStart`, `preToolUse`, `agentStop`, `sessionEnd` (trace capture). |
+| [`vibe-hooks-example.toml`](vibe-hooks-example.toml) | Mistral Vibe | Hook template for `~/.vibe/hooks.toml`: `session_start`, `pre_agent`, `pre_tool`, `post_tool`, `post_agent`, `session_end` invoking `saltmdb-vibe-hook.py`. |
 
 ### Python scripts
 
@@ -195,10 +199,11 @@ every body is fully shared).
 | [`saltmdb-post-tool-failure-circuit-breaker.py`](saltmdb-post-tool-failure-circuit-breaker.py) | `PostToolUse` on `log_event` | Fingerprints repeated `log_event(event_type="issue")` calls sharing an `error_code`; nudges CLAUDE.md rule 2 (stop after 2 consecutive failures, search memory, replan) instead of relying on the agent remembering it mid-loop. Also clears the retrieval-outcome-pending flag on a matching `log_event(event_type="retrieval_outcome")` call. |
 | [`saltmdb-stop-critique-gate.py`](saltmdb-stop-critique-gate.py) | `Stop` / `agentStop` | Two-stage gate: (1) mandatory self-reflection before closing a turn that touched files/commands — the questions come from an optional `stop-critique-questions.json` next to the script (`{"questions": [...]}`), falling back to two built-in defaults if it is missing or malformed; (2) requires that reflection to become a `store_memory` call or an explicit "no durable lesson" acknowledgment — otherwise a genuine finding just evaporates. Stage 1 is capped per session at a randomized 1–4 distinct episodes (rolled once per session id; retrying an unanswered prompt spends no budget), after which the gate goes quiet; Stage 2 is never capped. |
 | [`saltmdb-stop-trace-capture.py`](saltmdb-stop-trace-capture.py) | `agentStop` / `sessionEnd` (Copilot CLI only) | Trace capture for Copilot, which has no native `mcp_tool` hook entry: parses the session transcript and sends each interaction to the daemon (see "Conversation trace provenance"). Silent no-op unless the adapter has published its session file; always exits 0. |
+| [`saltmdb-vibe-hook.py`](saltmdb-vibe-hook.py) | All Vibe lifecycle events (Mistral Vibe only) | Adapter that translates Vibe hook events for the existing scripts, writes a synthetic transcript (`~/.saltmdb/hooks/vibe/<session_id>.jsonl`, `0600` in `0700` dir; prompts and replies truncated past 100,000 chars, no tool inputs/outputs except `log_event`'s `event_type`/`error_code`), and optionally captures traces via a pending-turn file (`<session_id>.turns.json`, prompts and first replies) when `SALTMDB_TRACE_CAPTURE_ENABLED` is enabled on both the MCP entry and the hook command. A session with no SALTMDB call is not traced, and subagents inherit the parent's search state for the pre-tool gate but are not traced. Files older than 7 days are pruned only when a new session starts. |
 | [`saltmdb-stop-retrieval-outcome-gate.py`](saltmdb-stop-retrieval-outcome-gate.py) | `Stop` / `agentStop` | Telemetry enforcement: if `search_memory` was called this turn (per the pending flag above), requires a `log_event(event_type="retrieval_outcome", ...)` call before the turn closes; nudges once, then lets it go rather than block forever. See the `saltmdb-usage` skill for the logging convention. |
 | [`saltmdb-stop-related-memories.py`](saltmdb-stop-related-memories.py) | `Stop` (Claude Code; Codex experimental) | Experimental and off by default: lists up to three related memories the agent has not seen after it answers, through `saltmdb-cli related-memories`. See "Answer-side related memories". |
 | [`saltmdb-session-end-wrapup-reminder.py`](saltmdb-session-end-wrapup-reminder.py) | `SessionEnd` | One-shot reminder, at true session close (not every turn), to check `get_events` for anything durable that only exists in the ephemeral event ledger. |
-| [`saltmdb-pre-compact-sweep.py`](saltmdb-pre-compact-sweep.py) | `PreCompact` (Claude Code native; absent from Codex, Antigravity and Copilot examples) | Command entry a harness may invoke as a PreCompact hook. It reads the transcript named in the hook payload through the validated reader, supplies a bounded tail on stdin, and shells out to `codex exec` or `claude -p` (tried in that order; set `SALTMDB_HOOK_PREFERRED_AGENT=claude` to try `claude -p` first). Manual/cron runs have no hook stdin or `transcript_path` and do nothing. |
+| [`saltmdb-pre-compact-sweep.py`](saltmdb-pre-compact-sweep.py) | `PreCompact` (Claude Code native; absent from Codex, Antigravity, Copilot and Mistral Vibe examples) | Command entry a harness may invoke as a PreCompact hook. It reads the transcript named in the hook payload through the validated reader, supplies a bounded tail on stdin, and shells out to `codex exec` or `claude -p` (tried in that order; set `SALTMDB_HOOK_PREFERRED_AGENT=claude` to try `claude -p` first). Manual/cron runs have no hook stdin or `transcript_path` and do nothing. |
 | [`saltmdb-skill-review-sweep.py`](saltmdb-skill-review-sweep.py) | Manual / cron only (no lifecycle event) | Mining and diagnosis sweep for skill/hook improvements. Shells out to `claude -p` or `codex exec` to perform a 5-step telemetry review (mine, diagnose, pair-check, propose, gate). Never auto-applies file edits; outputs proposals as gated memories for human review. |
 | [`saltmdb-checkable-fact-drift-sweep.py`](saltmdb-checkable-fact-drift-sweep.py) | Manual / cron only (no lifecycle event) | Periodic sweep verifying checkable fact memories against live repository source code to flag stale citations. Never auto-corrects or edits content; flags surface via `search_memory`'s `drift_flag` field. |
 
@@ -233,8 +238,7 @@ Copy hook scripts (including `_saltmdb_hook_common.py`) to `~/.copilot/hooks/` (
 
 ## 🪟 Windows notes
 
-The three command-based example configs (Claude Code, Antigravity, and Copilot) invoke scripts as
-`python <path>` (never a bare `.py` path relying on the POSIX shebang line); Codex uses native
+The four command-based example configs (Claude Code, Antigravity, Copilot, and Mistral Vibe) invoke scripts explicitly with Python (never a bare `.py` path relying on the POSIX shebang line): `python <path>` for Claude Code, Antigravity, and Copilot, and `python3 <path>` for Mistral Vibe (whose trace capture is Linux-only); Codex uses native
 `mcp_tool` entries instead. This is confirmed necessary, not just defensive: native Windows has no shebang
 support at all, and `python3` (the POSIX convention this repo otherwise uses) is typically not on
 `PATH` on Windows, only `python`/`py` (community-confirmed, e.g.

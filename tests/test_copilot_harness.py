@@ -10,7 +10,9 @@ from saltmdb.domain.services import trace_service
 _OMP_CHECK = "CHECK(harness IN ('codex','claude_code','omp'))"
 _COPILOT_CHECK = "CHECK(harness IN ('codex','claude_code','omp','copilot'))"
 _HERMES_CHECK = "CHECK(harness IN ('codex','claude_code','omp','copilot','hermes'))"
-_CURRENT_CHECK = "CHECK(harness IN ('codex','claude_code','omp','copilot','hermes','opencode'))"
+_CURRENT_CHECK = (
+    "CHECK(harness IN ('codex','claude_code','omp','copilot','hermes','opencode','vibe'))"
+)
 
 
 def _table_sql(conn) -> str:

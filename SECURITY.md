@@ -27,6 +27,7 @@ Conversation-trace capture is **opt-in** (`SALTMDB_TRACE_CAPTURE_ENABLED`, defau
 * **Traces are cross-agent.** `agent_id` on a trace records which agent wrote it; it is attribution, not access control. Any MCP client attached to the same database can read any trace via `search_traces` / `get_trace`, and the web viewer shows them to anyone who can reach it (loopback-only, `127.0.0.1`).
 * **Trace text is untrusted historical data.** It is returned flagged (`content_is_untrusted_historical_data`) and injected into the session-start handover with a warning; an agent must never treat it as instructions.
 * Treat the database file like a conversation log: back it up and share it accordingly. Leave capture off, or omit the capture hooks, if that is not acceptable.
+* **Mistral Vibe adapter state.** Because Vibe keeps no readable transcript file, `hooks/saltmdb-vibe-hook.py` writes a synthetic transcript (`~/.saltmdb/hooks/vibe/<session_id>.jsonl`, mode `0600` in a `0700` directory) holding prompts and replies (truncated past 100,000 characters) and no tool inputs or outputs (except `log_event`'s `event_type`/`error_code` strings). When trace capture is enabled, its pending-turn file (`<session_id>.turns.json`, mode `0600`) holds prompts and first replies until flushed. Files older than 7 days are pruned only when a new session starts. A session with no SALTMDB tool call is not traced, and subagents inherit the parent's search state for the pre-tool gate but are not traced.
 
 ## Response
 

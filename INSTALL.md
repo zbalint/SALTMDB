@@ -257,6 +257,34 @@ Add the following to the `mcpServers` block (replace paths with your own from St
 > If `-m saltmdb` still fails (e.g. `ModuleNotFoundError`), switch to the script path approach:
 > `"args": ["/path/to/SALTMDB/saltmdb_server.py"]`
 
+### C. Mistral Vibe
+
+Config location: `~/.vibe/config.toml`. Add the MCP server entry (replace the Python path with
+your own from Step 1):
+
+```toml
+[[mcp_servers]]
+name = "saltmdb"
+transport = "stdio"
+command = "/home/you/.venv/bin/python"
+args = ["-m", "saltmdb"]
+startup_timeout_sec = 90
+
+[mcp_servers.env]
+SALTMDB_AGENT_ID = "vibe"
+# Trace capture requires SALTMDB_TRACE_CAPTURE_ENABLED on BOTH this MCP entry and the hook command.
+# SALTMDB_TRACE_CAPTURE_ENABLED = "true"
+```
+
+Global instructions live at `~/.vibe/AGENTS.md`. Hooks are configured in `~/.vibe/hooks.toml`;
+see [`hooks/vibe-hooks-example.toml`](hooks/vibe-hooks-example.toml) for the six `[[hooks]]`
+entries that invoke [`hooks/saltmdb-vibe-hook.py`](hooks/saltmdb-vibe-hook.py). Trace capture
+needs `SALTMDB_TRACE_CAPTURE_ENABLED` set on **both** the MCP server entry and the hook command
+environment (otherwise either no adapter identity file is published or the adapter skips capture).
+Limits: a Vibe session with no SALTMDB tool call is not traced (the MCP server starts lazily on
+the first call, so no adapter identity file exists), and subagents inherit the parent's search
+state for the pre-tool gate but are not traced.
+
 ---
 
 ## 5. Running the Database Viewer
@@ -310,7 +338,7 @@ Since MCP servers run over standard I/O, error output is consumed by the client 
 
 ## 8. Setting Up Lifecycle Hooks for Agent Automation
 
-To maximize reliability, SALTMDB supports automated lifecycle hooks for **Claude Code**, **Google Antigravity CLI (`agy`)**, and **GitHub Copilot CLI**.
+To maximize reliability, SALTMDB supports automated lifecycle hooks for **Claude Code**, **Google Antigravity CLI (`agy`)**, **GitHub Copilot CLI**, and **Mistral Vibe**.
 
 Lifecycle hooks automate:
 1. **Context Bootstrap:** Automatically inject core rules and project memory digests into your session on start.
@@ -323,5 +351,6 @@ Lifecycle hooks automate:
 - **Claude Code:** Add hook definitions to `~/.claude/settings.json` pointing to scripts in `~/.claude/hooks/`.
 - **Google Antigravity CLI (`agy`):** Configure `PreInvocation` and `PreToolUse` hooks in `~/.gemini/antigravity-cli/settings.json`.
 - **GitHub Copilot CLI:** Add `.github/hooks/saltmdb.json` or `~/.copilot/hooks/saltmdb.json` using the `preToolUse` permission JSON protocol (`{"permissionDecision": "allow" | "deny"}`).
+- **Mistral Vibe:** Add the entries from [`hooks/vibe-hooks-example.toml`](hooks/vibe-hooks-example.toml) to `~/.vibe/hooks.toml` pointing to `saltmdb-vibe-hook.py`.
 
 👉 **For complete script source listings and JSON configurations, check the [`hooks/`](hooks/) directory**, including its own `README.md`.

@@ -123,7 +123,13 @@ def _transcript_roots() -> tuple[Path, ...]:
     elif home is not None:
         roots.append(home / ".codex" / "sessions")
     if home is not None:
-        roots.extend((home / ".copilot" / "session-state", home / ".omp" / "agent" / "sessions"))
+        roots.extend(
+            (
+                home / ".copilot" / "session-state",
+                home / ".omp" / "agent" / "sessions",
+                home / ".saltmdb" / "hooks" / "vibe",
+            )
+        )
     return tuple(roots)
 
 
