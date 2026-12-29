@@ -21,7 +21,9 @@ run "$VENV/bin/ruff" check .
 run "$VENV/bin/ruff" format --check .
 run "$VENV/bin/mypy" src
 run "$VENV/bin/bandit" -c pyproject.toml -r src -q
-run "$VENV/bin/pip-audit" --skip-editable
+# CVE-2026-137940 (pillow 13.0.0) has no fixed release yet. Remove the ignore as soon as
+# pip-audit lists a fix version, and upgrade pillow instead.
+run "$VENV/bin/pip-audit" --skip-editable --ignore-vuln CVE-2026-137940
 run "$VENV/bin/deptry" src
 run "$VENV/bin/pytest" -q tests/ hooks/tests/
 

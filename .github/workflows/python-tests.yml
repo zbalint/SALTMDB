@@ -92,7 +92,9 @@ jobs:
         run: uv run --no-sync bandit -c pyproject.toml -r src -q
 
       - name: pip-audit
-        run: uv run --no-sync pip-audit --skip-editable
+        # CVE-2026-137940 (pillow 13.0.0) has no fixed release yet. Remove the ignore as soon as
+        # pip-audit lists a fix version, and upgrade pillow instead.
+        run: uv run --no-sync pip-audit --skip-editable --ignore-vuln CVE-2026-137940
 
       - name: deptry
         run: uv run --no-sync deptry src
