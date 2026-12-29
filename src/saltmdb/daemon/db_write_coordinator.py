@@ -6,6 +6,7 @@ owns its SQLite connection and never shares it with request or model threads.
 
 from __future__ import annotations
 
+import concurrent.futures
 import queue
 import sqlite3
 import threading
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Generic, Literal, TypeVar
 
 import logging
+
+from saltmdb import config
 
 try:
     import sqlite_vec
@@ -102,7 +105,7 @@ class DbWriteCoordinator:
             (self._foreground if priority == "foreground" else self._background).put(job)
         with self._wakeup:
             self._wakeup.notify()
-        return future.result() if wait else future
+        return self._wait_for_result(label, future) if wait else future
 
     def submit_maintenance(
         self, label: str, fn: Callable[[sqlite3.Connection], T], *, wait: bool = True
@@ -123,7 +126,34 @@ class DbWriteCoordinator:
             self._background.put(_Job(label, _Maintenance(fn), future, time.monotonic()))
         with self._wakeup:
             self._wakeup.notify()
-        return future.result() if wait else future
+        return self._wait_for_result(label, future) if wait else future
+
+    def _wait_for_result(self, label: str, future: Future[T]) -> T:
+        done, _ = concurrent.futures.wait([future], timeout=config.DAEMON_SLOW_WRITE_LOG_S)
+        if not done:
+            with self._admission_lock:
+                depth = self._foreground.qsize() + self._background.qsize()
+            logger.warning(
+                "Waiting for DB write job label=%s active_label=%s queue_depth=%d after %.3fs",
+                label,
+                self._active_label,
+                depth,
+                config.DAEMON_SLOW_WRITE_LOG_S,
+            )
+        return future.result()
+
+    def _log_slow_job(self, label: str, wait_s: float, run_s: float) -> None:
+        if wait_s + run_s <= config.DAEMON_SLOW_WRITE_LOG_S:
+            return
+        with self._admission_lock:
+            depth = self._foreground.qsize() + self._background.qsize()
+        logger.warning(
+            "Slow DB write job label=%s wait_s=%.3f run_s=%.3f queue_depth=%d",
+            label,
+            wait_s,
+            run_s,
+            depth,
+        )
 
     def telemetry(self) -> dict[str, object]:
         with self._admission_lock:
@@ -204,6 +234,8 @@ class DbWriteCoordinator:
     def _execute_job(self, job: "_Job") -> None:
         """Run one job's fn inside a write transaction (or directly if it's a _Maintenance job),
         then settle its Future. Called only from the writer thread."""
+        started_at = time.monotonic()
+        wait_s = max(0.0, started_at - job.enqueued_at)
         self._active_label = job.label
         self._active_transaction = True
         try:
@@ -222,8 +254,10 @@ class DbWriteCoordinator:
 
                 result = write_transaction_retrying(self._conn, _in_transaction)  # type: ignore[arg-type]
         except BaseException as exc:
+            run_s = max(0.0, time.monotonic() - started_at)
             with self._stats_lock:
                 self._failed += 1
+            self._log_slow_job(job.label, wait_s, run_s)
             # Future callbacks may submit more work.  Mark this job complete before invoking
             # them so they enqueue normally, never as a bogus nested autocommit operation.
             self._active_transaction = False
@@ -231,8 +265,10 @@ class DbWriteCoordinator:
             if not isinstance(exc, Exception):
                 raise
         else:
+            run_s = max(0.0, time.monotonic() - started_at)
             with self._stats_lock:
                 self._completed += 1
+            self._log_slow_job(job.label, wait_s, run_s)
             self._active_transaction = False
             job.future.set_result(result)
         finally:
@@ -285,3 +321,39 @@ class _Maintenance(Generic[T]):
 
     def __call__(self, conn: sqlite3.Connection) -> T:
         return self.fn(conn)
+
+
+def _log_best_effort_late_failure(label: str, future: Future[Any]) -> None:
+    try:
+        future.result()
+    except Exception as exc:
+        logger.warning(
+            "Best-effort DB write job failed after wait expiry label=%s error_type=%s",
+            label,
+            type(exc).__name__,
+        )
+
+
+def settle_best_effort(coordinator: Any, submitted: Any, label: str) -> Future[Any] | None:
+    """Wait up to ``DAEMON_BEST_EFFORT_WRITE_WAIT_S`` for a submitted best-effort write.
+
+    Non-``Future`` values (for example immediate test doubles) return ``None``. If the future
+    completes within the bound, its exception (if any) is raised and ``None`` is returned.
+    Otherwise, logs one expiry WARNING, attaches a late-failure logger callback, and returns
+    the pending ``Future`` so callers may attach their own callback.
+    """
+    if not isinstance(submitted, Future):
+        return None
+    done, _ = concurrent.futures.wait([submitted], timeout=config.DAEMON_BEST_EFFORT_WRITE_WAIT_S)
+    if done:
+        submitted.result()
+        return None
+    telemetry = coordinator.telemetry()
+    logger.warning(
+        "Best-effort DB write wait expired label=%s active_label=%s queue_depth=%s",
+        label,
+        telemetry.get("active_label"),
+        telemetry.get("queue_depth"),
+    )
+    submitted.add_done_callback(lambda fut: _log_best_effort_late_failure(label, fut))
+    return submitted

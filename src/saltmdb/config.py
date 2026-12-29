@@ -685,6 +685,10 @@ DAEMON_PORT_PAIR_COUNT = 8000  # ports 49500-65499 (8000 pairs * 2)
 DAEMON_RPC_MAX_MESSAGE_BYTES = 33_554_432  # 32 MiB
 DAEMON_RPC_CONNECT_TIMEOUT_S = 2.0
 DAEMON_RPC_CALL_TIMEOUT_S = 60.0  # generous for a cold embedding-model load or a large search
+# Bounded wait for best-effort writes on read/session-lifecycle paths (SPEC-WRITER-STALL D1/D2).
+DAEMON_BEST_EFFORT_WRITE_WAIT_S = 2.0
+# Threshold above which a slow DB writer job or long caller wait logs a WARNING (D5).
+DAEMON_SLOW_WRITE_LOG_S = 5.0
 
 # Probe-port identify responder (daemon/server.py): ordinary hygiene bounds, not safety-critical
 # (the probe port is not the ownership-arbitration mechanism -- that's the election guard alone).

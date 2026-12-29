@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from saltmdb.config import get_db_path
+from saltmdb.daemon.db_write_coordinator import settle_best_effort
 from saltmdb.db.connection import close_connection, get_connection, write_transaction_retrying
 from saltmdb.utils.envelope import error, ok, rejected, warning
 from saltmdb.utils.text import compute_content_hash, extract_title_and_snippet
@@ -38,18 +39,46 @@ def _open_connection(db_connection, db_path: str | None):
     return get_connection(db_path or get_db_path()), True
 
 
+_DEFAULT_TRACE_TIMEOUT_SECONDS = 3600
+
+
+def _abandoned_pending_predicate(cutoff: str) -> tuple[str, list[str]]:
+    """SQL condition for a pending ``conversation_traces`` row (aliased ``ct``) that is abandoned."""
+    return (
+        """(
+            ct.status = 'pending'
+            AND (
+                ct.agent_session_id IN (
+                    SELECT session_id FROM _agent_sessions WHERE ended_at IS NOT NULL
+                )
+                OR ct.created_at < ?
+            )
+        )""",
+        [cutoff],
+    )
+
+
+def _effective_status_sql(
+    timeout_seconds: int = _DEFAULT_TRACE_TIMEOUT_SECONDS,
+) -> tuple[str, list[str]]:
+    cutoff = (datetime.now(UTC) - timedelta(seconds=timeout_seconds)).isoformat()
+    predicate, params = _abandoned_pending_predicate(cutoff)
+    return (f"CASE WHEN {predicate} THEN 'incomplete' ELSE ct.status END", params)
+
+
 def _sweep_abandoned_traces(
     conn,
     *,
     agent_session_id: str | None = None,
     agent_id: str | None = None,
-    timeout_seconds: int = 3600,
+    timeout_seconds: int = _DEFAULT_TRACE_TIMEOUT_SECONDS,
 ) -> int:
     """Mark pending traces incomplete after session resolution or a safe timeout."""
     now = datetime.now(UTC).isoformat()
     cutoff = (datetime.now(UTC) - timedelta(seconds=timeout_seconds)).isoformat()
-    scope_clauses = ["ct.status = 'pending'"]
-    scope_params: list[Any] = []
+    predicate, predicate_params = _abandoned_pending_predicate(cutoff)
+    scope_clauses = [predicate]
+    scope_params: list[Any] = [*predicate_params]
     if agent_session_id is not None:
         scope_clauses.append("ct.agent_session_id = ?")
         scope_params.append(agent_session_id)
@@ -59,27 +88,15 @@ def _sweep_abandoned_traces(
     scope_sql = " AND ".join(scope_clauses)
 
     def _write(c) -> int:
-        event_cursor = c.execute(
+        cursor = c.execute(
             f"""
             UPDATE conversation_traces AS ct
             SET status = 'incomplete', updated_at = ?
             WHERE {scope_sql}
-              AND ct.agent_session_id IN (
-                  SELECT session_id FROM _agent_sessions WHERE ended_at IS NOT NULL
-              )
             """,
             [now, *scope_params],
         )
-        fallback_cursor = c.execute(
-            f"""
-            UPDATE conversation_traces AS ct
-            SET status = 'incomplete', updated_at = ?
-            WHERE {scope_sql}
-              AND ct.created_at < ?
-            """,
-            [now, *scope_params, cutoff],
-        )
-        return event_cursor.rowcount + fallback_cursor.rowcount
+        return cursor.rowcount
 
     return write_transaction_retrying(conn, _write)
 
@@ -360,13 +377,17 @@ def capture_trace_complete(
 
 def _run_read_sweep(conn, coordinator, tool_name: str) -> None:
     # Not owner-scoped: traces are readable across agents, so a read must not surface another
-    # agent's abandoned pending trace as still "pending".
+    # agent's abandoned pending trace as still "pending". Bounded by
+    # DAEMON_BEST_EFFORT_WRITE_WAIT_S; reads derive "incomplete" when the sweep has not run yet.
     if coordinator is not None:
-        coordinator.submit(
-            f"trace-sweep:{tool_name}",
+        label = f"trace-sweep:{tool_name}"
+        submitted = coordinator.submit(
+            label,
             lambda writer_conn: _sweep_abandoned_traces(writer_conn),
             priority="foreground",
+            wait=False,
         )
+        settle_best_effort(coordinator, submitted, label)
     else:
         _sweep_abandoned_traces(conn)
 
@@ -394,16 +415,17 @@ def _trace_search_rows(
             "WHERE f.trace_id = ct.id AND f.entity_id = ?)"
         )
         params.append(entity_id)
+    status_sql, status_params = _effective_status_sql()
     return conn.execute(
         f"""
-        SELECT ct.id, ct.harness, ct.status, ct.created_at, ct.completed_at,
+        SELECT ct.id, ct.harness, {status_sql}, ct.created_at, ct.completed_at,
                ct.user_prompt, ct.final_assistant_message
         FROM conversation_traces AS ct
         WHERE {" AND ".join(where) or "1 = 1"}
         ORDER BY ct.created_at DESC, ct.id DESC
         LIMIT ? OFFSET ?
         """,
-        [*params, page_size + 1, offset],
+        [*status_params, *params, page_size + 1, offset],
     ).fetchall()
 
 
@@ -491,16 +513,17 @@ def get_trace(
     conn, should_close = _open_connection(db_connection, db_path)
     try:
         _run_read_sweep(conn, coordinator, "get_trace")
+        status_sql, status_params = _effective_status_sql()
         row = conn.execute(
-            """
-            SELECT id, agent_session_id, agent_id, harness, harness_session_id,
-                   harness_turn_id, status, user_prompt, user_prompt_hash,
-                   final_assistant_message, final_assistant_message_hash,
-                   capture_error, created_at, updated_at, completed_at
-            FROM conversation_traces
-            WHERE id = ?
+            f"""
+            SELECT ct.id, ct.agent_session_id, ct.agent_id, ct.harness, ct.harness_session_id,
+                   ct.harness_turn_id, {status_sql}, ct.user_prompt, ct.user_prompt_hash,
+                   ct.final_assistant_message, ct.final_assistant_message_hash,
+                   ct.capture_error, ct.created_at, ct.updated_at, ct.completed_at
+            FROM conversation_traces AS ct
+            WHERE ct.id = ?
             """,
-            (trace_id,),
+            (*status_params, trace_id),
         ).fetchone()
         if row is None:
             return rejected([error("UNKNOWN_TRACE_ID", f"No trace matches trace_id '{trace_id}'.")])

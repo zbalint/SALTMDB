@@ -119,7 +119,7 @@ class TestDaemonStateConcurrency(unittest.TestCase):
             self.assertEqual(row[1], row[2])
             self.assertIsNone(row[3])
             self.assertEqual(
-                coordinator.submissions[0], ("record_agent_session", "foreground", True)
+                coordinator.submissions[0], ("record_agent_session", "foreground", False)
             )
             conn.close()
 
