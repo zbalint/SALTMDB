@@ -13,7 +13,7 @@ SALTMDB is built using standard Python libraries and SQLite, prioritizing concur
 graph TD
     subgraph Active Agents
         A[Antigravity CLI]
-        B[Copilot / Claude Code / Codex]
+        B[Copilot / Claude Code / Codex / Mistral Vibe]
     end
 
     subgraph "Per-Agent Thin Adapter (one stdio MCP process per agent)"
