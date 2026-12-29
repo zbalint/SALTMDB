@@ -306,6 +306,33 @@ def _rpc_write_lost_response(tool_name: str, *, timeout: bool = False) -> dict:
     }
 
 
+_UNHANDLED = object()
+
+
+def _rpc_call_timeout_response(tool_name: str):
+    if tool_name in protocol.READ_TOOLS:
+        return _rpc_timeout_read_response()
+    if tool_name in protocol.WRITE_TOOLS:
+        return _rpc_write_lost_response(tool_name, timeout=True)
+    return _UNHANDLED
+
+
+def _rpc_connection_lost_response(db_path, tool_name: str, kwargs):
+    if tool_name in protocol.READ_TOOLS:
+        return _rpc_read_retry(db_path, tool_name, kwargs)
+    if tool_name in protocol.WRITE_TOOLS:
+        return _rpc_write_lost_response(tool_name)
+    return _UNHANDLED
+
+
+def _rpc_error_response(db_path, tool_name: str, kwargs, code: str):
+    if code == "CALL_TIMEOUT":
+        return _rpc_call_timeout_response(tool_name)
+    if code == "MID_CALL_FAILURE":
+        return _rpc_connection_lost_response(db_path, tool_name, kwargs)
+    return _UNHANDLED
+
+
 def _rpc_dispatch_with_recovery(db_path, tool_name, kwargs):
     try:
         return _rpc_call_once(db_path, tool_name, kwargs)
@@ -316,19 +343,10 @@ def _rpc_dispatch_with_recovery(db_path, tool_name, kwargs):
             "and repeat the call; nothing was executed.",
         )
     except daemon_client.DaemonRpcError as e:
-        if e.code == "CALL_TIMEOUT":
-            if tool_name in protocol.READ_TOOLS:
-                return _rpc_timeout_read_response()
-            if tool_name in protocol.WRITE_TOOLS:
-                return _rpc_write_lost_response(tool_name, timeout=True)
+        response = _rpc_error_response(db_path, tool_name, kwargs, e.code)
+        if response is _UNHANDLED:
             raise
-        if e.code != "MID_CALL_FAILURE":
-            raise
-        if tool_name in protocol.READ_TOOLS:
-            return _rpc_read_retry(db_path, tool_name, kwargs)
-        if tool_name in protocol.WRITE_TOOLS:
-            return _rpc_write_lost_response(tool_name)
-        raise
+        return response
 
 
 def _rpc_prepare_kwargs(tool_name: str, kwargs: dict) -> dict:

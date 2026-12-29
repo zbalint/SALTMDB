@@ -582,6 +582,16 @@ def _refresh_call_session(
     return params
 
 
+def _exchange_frame(sock: socket.socket, request: dict[str, Any]) -> dict[str, Any]:
+    try:
+        protocol.send_frame(sock, request)
+        return protocol.recv_frame(sock)
+    except TimeoutError as e:
+        raise _CallTimeout(str(e)) from e
+    except (OSError, protocol.FrameError) as e:
+        raise _MidCallFailure(str(e)) from e
+
+
 def _send_call_request(info: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
         with socket.create_connection(
@@ -589,13 +599,7 @@ def _send_call_request(info: dict[str, Any], method: str, params: dict[str, Any]
         ) as sock:
             sock.settimeout(DAEMON_RPC_CALL_TIMEOUT_S)
             request = protocol.build_request(method, params, token=info["auth_token"])
-            try:
-                protocol.send_frame(sock, request)
-                return protocol.recv_frame(sock)
-            except TimeoutError as e:
-                raise _CallTimeout(str(e)) from e
-            except (OSError, protocol.FrameError) as e:
-                raise _MidCallFailure(str(e)) from e
+            return _exchange_frame(sock, request)
     except _CallTimeout as e:
         raise DaemonRpcError("CALL_TIMEOUT", str(e)) from e
     except _MidCallFailure as e:
