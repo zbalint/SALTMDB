@@ -7,42 +7,36 @@
 
 [[hooks]]
 name = "saltmdb-session-start"
-type = "command"
-event = "session_start"
+type = "session_start"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60
 
 [[hooks]]
 name = "saltmdb-pre-agent"
-type = "command"
-event = "pre_agent"
+type = "pre_agent"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60
 
 [[hooks]]
 name = "saltmdb-pre-tool"
-type = "command"
-event = "pre_tool"
+type = "pre_tool"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60
 
 [[hooks]]
 name = "saltmdb-post-tool"
-type = "command"
-event = "post_tool"
+type = "post_tool"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60
 
 [[hooks]]
 name = "saltmdb-post-agent"
-type = "command"
-event = "post_agent"
+type = "post_agent"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60
 
 [[hooks]]
 name = "saltmdb-session-end"
-type = "command"
-event = "session_end"
+type = "session_end"
 command = "python3 ~/.mcp/SALTMDB/hooks/saltmdb-vibe-hook.py"
 timeout = 60

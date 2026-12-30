@@ -6,6 +6,7 @@ import stat
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -239,6 +240,18 @@ class TestVibeHookInputAndTranscript(unittest.TestCase):
         transcript = self._transcript_path().read_text(encoding="utf-8")
         self.assertNotIn("critique-prompt", transcript)
         self.assertEqual(transcript.count("critique-quoted"), 2)
+
+
+class TestVibeHooksExample(unittest.TestCase):
+    def test_example_names_each_event_in_type(self):
+        # Vibe 3.2.9 takes the event name as ``type`` and rejects an ``event`` key.
+        example = Path(__file__).resolve().parents[1] / "vibe-hooks-example.toml"
+        hooks = tomllib.loads(example.read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(
+            [hook["type"] for hook in hooks],
+            ["session_start", "pre_agent", "pre_tool", "post_tool", "post_agent", "session_end"],
+        )
+        self.assertFalse([hook for hook in hooks if "event" in hook])
 
 
 if __name__ == "__main__":
