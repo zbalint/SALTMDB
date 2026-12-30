@@ -259,6 +259,18 @@ def _rpc_call_once(db_path, tool_name, kwargs):
     )
 
 
+def _rpc_timeout_read_response() -> dict:
+    return rejected(
+        [
+            error(
+                "DAEMON_TIMEOUT",
+                "The SALTMDB daemon did not answer in time. No automatic retry was attempted; "
+                "try again after the daemon finishes its current work.",
+            )
+        ]
+    )
+
+
 def _rpc_read_retry(db_path, tool_name, kwargs):
     try:
         return _rpc_call_once(db_path, tool_name, kwargs)
@@ -268,21 +280,57 @@ def _rpc_read_retry(db_path, tool_name, kwargs):
             "The SALTMDB daemon is still starting after a restart. Wait a "
             "few seconds and repeat the call; nothing was executed.",
         )
+    except daemon_client.DaemonRpcError as e:
+        if e.code == "CALL_TIMEOUT":
+            return _rpc_timeout_read_response()
+        raise
 
 
-def _rpc_write_lost_response(tool_name: str) -> dict:
+def _rpc_write_lost_response(tool_name: str, *, timeout: bool = False) -> dict:
+    opening, retry = (
+        ("The daemon did not answer in time while this write was in flight.", "Check")
+        if timeout
+        else ("The daemon connection was lost while this write was in flight.", "Re-verify")
+    )
     return {
         "status": "DAEMON_CONNECTION_LOST_DURING_WRITE",
         "tool": tool_name,
         "advice": (
-            "The daemon connection was lost while this write was in flight. "
+            f"{opening} "
             "Whether it committed is unknown from here -- SQLite's own "
             "transaction durability means it either fully committed or fully "
             "rolled back, never partially, but that answer didn't make it "
-            "back over this connection. Re-verify before retrying, to avoid "
+            f"back over this connection. {retry} before retrying, to avoid "
             "creating a duplicate."
         ),
     }
+
+
+_UNHANDLED = object()
+
+
+def _rpc_call_timeout_response(tool_name: str):
+    if tool_name in protocol.READ_TOOLS:
+        return _rpc_timeout_read_response()
+    if tool_name in protocol.WRITE_TOOLS:
+        return _rpc_write_lost_response(tool_name, timeout=True)
+    return _UNHANDLED
+
+
+def _rpc_connection_lost_response(db_path, tool_name: str, kwargs):
+    if tool_name in protocol.READ_TOOLS:
+        return _rpc_read_retry(db_path, tool_name, kwargs)
+    if tool_name in protocol.WRITE_TOOLS:
+        return _rpc_write_lost_response(tool_name)
+    return _UNHANDLED
+
+
+def _rpc_error_response(db_path, tool_name: str, kwargs, code: str):
+    if code == "CALL_TIMEOUT":
+        return _rpc_call_timeout_response(tool_name)
+    if code == "MID_CALL_FAILURE":
+        return _rpc_connection_lost_response(db_path, tool_name, kwargs)
+    return _UNHANDLED
 
 
 def _rpc_dispatch_with_recovery(db_path, tool_name, kwargs):
@@ -295,13 +343,10 @@ def _rpc_dispatch_with_recovery(db_path, tool_name, kwargs):
             "and repeat the call; nothing was executed.",
         )
     except daemon_client.DaemonRpcError as e:
-        if e.code != "MID_CALL_FAILURE":
+        response = _rpc_error_response(db_path, tool_name, kwargs, e.code)
+        if response is _UNHANDLED:
             raise
-        if tool_name in protocol.READ_TOOLS:
-            return _rpc_read_retry(db_path, tool_name, kwargs)
-        if tool_name in protocol.WRITE_TOOLS:
-            return _rpc_write_lost_response(tool_name)
-        raise
+        return response
 
 
 def _rpc_prepare_kwargs(tool_name: str, kwargs: dict) -> dict:
@@ -675,6 +720,8 @@ def _search_envelope(
     include_related: bool,
     mode: str | None,
 ) -> dict[str, Any]:
+    if isinstance(raw, dict) and raw.get("status") == "rejected":
+        return raw
     service_error = _search_service_error(raw)
     if service_error is not None:
         return rejected([error(error_codes.INTERNAL_ERROR, service_error)])

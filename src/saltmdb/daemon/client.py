@@ -582,6 +582,16 @@ def _refresh_call_session(
     return params
 
 
+def _exchange_frame(sock: socket.socket, request: dict[str, Any]) -> dict[str, Any]:
+    try:
+        protocol.send_frame(sock, request)
+        return protocol.recv_frame(sock)
+    except TimeoutError as e:
+        raise _CallTimeout(str(e)) from e
+    except (OSError, protocol.FrameError) as e:
+        raise _MidCallFailure(str(e)) from e
+
+
 def _send_call_request(info: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
         with socket.create_connection(
@@ -589,11 +599,9 @@ def _send_call_request(info: dict[str, Any], method: str, params: dict[str, Any]
         ) as sock:
             sock.settimeout(DAEMON_RPC_CALL_TIMEOUT_S)
             request = protocol.build_request(method, params, token=info["auth_token"])
-            try:
-                protocol.send_frame(sock, request)
-                return protocol.recv_frame(sock)
-            except (OSError, protocol.FrameError) as e:
-                raise _MidCallFailure(str(e)) from e
+            return _exchange_frame(sock, request)
+    except _CallTimeout as e:
+        raise DaemonRpcError("CALL_TIMEOUT", str(e)) from e
     except _MidCallFailure as e:
         raise DaemonRpcError("MID_CALL_FAILURE", str(e)) from e
 
@@ -705,6 +713,11 @@ def call_method(
                 _caller_agent_session_capability=_caller_agent_session_capability,
             )
         return response.get("result")
+
+
+class _CallTimeout(Exception):
+    """Internal marker distinguishing a mid-send/mid-recv socket timeout from a connect timeout
+    or a generic connection drop -- never escapes this module."""
 
 
 class _MidCallFailure(Exception):
@@ -899,15 +912,12 @@ class SessionConnection:
                         protocol.send_frame(
                             sock, protocol.build_request("goodbye", {}, token=self._auth_token)
                         )
-                        # The daemon persists ended_at (foreground, synchronous) before sending
-                        # this acknowledgement, so reading it back is a genuine confirmation, not
-                        # a courtesy. Fix (2026-08-26 review finding): close() previously sent
-                        # goodbye and tore down the socket without ever attempting to read the
-                        # response, so a server-side persistence failure -- reported back as an
-                        # INTERNAL_ERROR ack -- was silently indistinguishable from success.
-                        # Bounded by the socket's existing call timeout; deliberately not
-                        # retried here, since this is exit-time cleanup, not a call worth
-                        # blocking shutdown over.
+                        # The daemon waits up to DAEMON_BEST_EFFORT_WRITE_WAIT_S for ended_at to
+                        # persist before sending this acknowledgement (if the writer is stalled,
+                        # the close stays queued and any late failure is logged). Reading the ack
+                        # back still catches an immediate failure. Bounded by the socket's
+                        # existing call timeout; deliberately not retried here, since this is
+                        # exit-time cleanup, not a call worth blocking shutdown over.
                         ack = protocol.recv_frame(sock)
                         if not ack.get("ok"):
                             ack_error = ack.get("error") or {}

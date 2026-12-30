@@ -17,6 +17,7 @@ import socketserver
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -26,8 +27,11 @@ if TYPE_CHECKING:
 from saltmdb import config
 from saltmdb.daemon import discovery, platform_paths, protocol
 from saltmdb.daemon.dispatch import DISPATCH_TABLE, dispatch_tool
-from saltmdb.daemon.db_write_coordinator import DbWriteCoordinator
-from saltmdb.daemon.db_write_coordinator import CoordinatorUsageError
+from saltmdb.daemon.db_write_coordinator import (
+    CoordinatorUsageError,
+    DbWriteCoordinator,
+    settle_best_effort,
+)
 from saltmdb.daemon.embed_stall_monitor import EmbedStallMonitor
 from saltmdb.db.schema import init_db
 from saltmdb.utils.process_memory import format_process_memory
@@ -37,12 +41,66 @@ _DAEMON_SHUTTING_DOWN_MESSAGE = "daemon is shutting down"
 _DATABASE_WRITER_UNAVAILABLE_MESSAGE = "database writer unavailable"
 
 
+class _RegistrationFailedError(RuntimeError):
+    """Raised on the writer thread when a caller's provisional registration failed."""
+
+
+def _registration_failed(registration: Future[Any]) -> bool:
+    if registration.cancelled():
+        return True
+    return registration.done() and registration.exception() is not None
+
+
+def _registration_error_code(exc: BaseException) -> str:
+    if str(exc) == protocol.DAEMON_SHUTTING_DOWN:
+        return protocol.DAEMON_SHUTTING_DOWN
+    if (
+        isinstance(exc, CoordinatorUsageError)
+        and getattr(exc, "code", None) == protocol.DAEMON_SHUTTING_DOWN
+    ):
+        return protocol.DAEMON_SHUTTING_DOWN
+    return protocol.INTERNAL_ERROR
+
+
+class _RegistrationGuardedCoordinator:
+    """Refuse ``tool:*`` writes on the writer thread if the caller's registration failed."""
+
+    def __init__(self, coordinator: Any, registration: Future[Any]):
+        self._coordinator = coordinator
+        self._registration = registration
+
+    def submit(
+        self,
+        label: str,
+        fn: Any,
+        *,
+        priority: str = "foreground",
+        wait: bool = True,
+    ) -> Any:
+        if label.startswith("tool:"):
+            registration = self._registration
+
+            def _guarded(conn: Any) -> Any:
+                if _registration_failed(registration):
+                    raise _RegistrationFailedError(
+                        "caller session registration failed or was cancelled"
+                    )
+                return fn(conn)
+
+            return self._coordinator.submit(label, _guarded, priority=priority, wait=wait)
+        return self._coordinator.submit(label, fn, priority=priority, wait=wait)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._coordinator, name)
+
+
 @dataclass
 class _AgentSession:
     agent_session_id: str
     capability: str
     closing: bool = False
     leases: int = 0
+    registration: Future[Any] | None = None
 
 
 class _DaemonState:
@@ -134,7 +192,7 @@ class _DaemonState:
                 self._start_grace_timer()
 
     def close_agent_session(self, session_id: int) -> None:
-        """Persist a definitive normal goodbye before removing its live mapping."""
+        """Queue a definitive normal goodbye, bounded by DAEMON_BEST_EFFORT_WRITE_WAIT_S."""
         with self._lock:
             record = self._agent_sessions.get(session_id)
             agent_session_id = record.agent_session_id if record else None
@@ -142,13 +200,14 @@ class _DaemonState:
             import datetime
             from saltmdb.db import agent_sessions
 
-            self.coordinator.submit(
+            ended_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            submitted = self.coordinator.submit(
                 "close_agent_session",
-                lambda conn: agent_sessions.close_session(
-                    conn, agent_session_id, datetime.datetime.now(datetime.timezone.utc).isoformat()
-                ),
+                lambda conn: agent_sessions.close_session(conn, agent_session_id, ended_at),
                 priority="foreground",
+                wait=False,
             )
+            settle_best_effort(self.coordinator, submitted, "close_agent_session")
 
     def begin_goodbye(self, session_id: int) -> None:
         """Fence a hello session and wait for every already-accepted call to finish.
@@ -344,54 +403,91 @@ class _DaemonState:
         finally:
             self._release_inflight()
 
+    def _revoke_session_on_failed_registration(
+        self, session_id: int, record: _AgentSession, future: Any
+    ) -> None:
+        try:
+            future.result()
+        except Exception:
+            with self._leases_changed:
+                if self._agent_sessions.get(session_id) is record:
+                    record.closing = True
+                    self._leases_changed.notify_all()
+
+    def _submit_session_registration(
+        self,
+        coordinator: DbWriteCoordinator,
+        agent_session_id: str,
+        params: dict[str, Any],
+    ) -> Future[Any] | None:
+        from saltmdb.db import agent_sessions
+        import datetime
+
+        cwd = params.get("cwd") or None
+        agent_id = params.get("agent_id")
+        started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        submitted = coordinator.submit(
+            "record_agent_session",
+            lambda conn: agent_sessions.record_session(
+                conn,
+                agent_session_id,
+                cwd,
+                started_at,
+                agent_id,
+            ),
+            priority="foreground",
+            wait=False,
+        )
+        return settle_best_effort(coordinator, submitted, "record_agent_session")
+
+    def _publish_agent_session(
+        self,
+        session_id: int,
+        agent_session_id: str,
+        pending: Future[Any] | None,
+    ) -> str:
+        capability = secrets.token_urlsafe(32)
+        record = _AgentSession(agent_session_id, capability, registration=pending)
+        # Publish the record before attaching the revoking callback: a done-callback on a
+        # finished future runs immediately on this thread.
+        with self._lock:
+            self._agent_sessions[session_id] = record
+        if pending is not None:
+            pending.add_done_callback(
+                lambda fut: self._revoke_session_on_failed_registration(session_id, record, fut)
+            )
+        return capability
+
     def _record_agent_session(
         self, request_id: str | None, session_id: int, params: dict[str, Any]
     ) -> tuple[str | None, dict[str, Any] | None]:
-        if not params.get("agent_session_id"):
+        for field in ("agent_session_id", "agent_id", "cwd"):
+            if field in params and not isinstance(params[field], str):
+                self.unregister_session(session_id)
+                return None, protocol.build_error_response(
+                    request_id,
+                    protocol.MALFORMED_REQUEST,
+                    f"{field} must be a string",
+                )
+        agent_session_id = params.get("agent_session_id")
+        if not agent_session_id:
             return None, None
-        if self.coordinator is None:
+        coordinator = self.coordinator
+        if coordinator is None:
             self.unregister_session(session_id)
             return None, protocol.build_error_response(
                 request_id, protocol.INTERNAL_ERROR, _DATABASE_WRITER_UNAVAILABLE_MESSAGE
             )
         try:
-            from saltmdb.db import agent_sessions
-            import datetime
-
-            cwd = params.get("cwd") or None
-
-            self.coordinator.submit(
-                "record_agent_session",
-                lambda conn: agent_sessions.record_session(
-                    conn,
-                    params["agent_session_id"],
-                    cwd,
-                    datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    params.get("agent_id"),
-                ),
-                priority="foreground",
-            )
-            capability = secrets.token_urlsafe(32)
-            with self._lock:
-                self._agent_sessions[session_id] = _AgentSession(
-                    params["agent_session_id"], capability
-                )
+            pending = self._submit_session_registration(coordinator, agent_session_id, params)
+            capability = self._publish_agent_session(session_id, agent_session_id, pending)
             return capability, None
         except Exception as exc:
             self.unregister_session(session_id)
             logger.exception("Failed to record agent session")
-            code = (
-                protocol.DAEMON_SHUTTING_DOWN
-                if str(exc) == protocol.DAEMON_SHUTTING_DOWN
-                or (
-                    isinstance(exc, CoordinatorUsageError)
-                    and getattr(exc, "code", None) == protocol.DAEMON_SHUTTING_DOWN
-                )
-                else protocol.INTERNAL_ERROR
-            )
             return None, protocol.build_error_response(
                 request_id,
-                code,
+                _registration_error_code(exc),
                 f"failed to record agent session: {exc}",
             )
 
@@ -435,7 +531,8 @@ class _DaemonState:
                     session_id,
                     os.getpid(),
                 )
-        # Registration is a foreground write: once hello succeeds, its provenance row exists.
+        # Registration is a FIFO foreground write waited for up to DAEMON_BEST_EFFORT_WRITE_WAIT_S.
+        # A failure within the bound rejects hello; a failure after the bound marks the session closing.
         capability, error_response = self._record_agent_session(request_id, session_id, params)
         if error_response is not None:
             return error_response
@@ -525,12 +622,12 @@ class _DaemonState:
             record.leases = max(0, record.leases - 1)
             self._leases_changed.notify_all()
 
-    def _handle_tool_call(
+    def _validate_tool_call(
         self,
         request_id: str | None,
         params: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Dispatch a tool_call RPC method."""
+    ) -> tuple[str, dict[str, Any]] | dict[str, Any]:
+        """Return ``(tool, kwargs)``, or the error response that rejects the request."""
         tool = params.get("tool")
         if tool not in DISPATCH_TABLE:
             return protocol.build_error_response(
@@ -552,6 +649,43 @@ class _DaemonState:
                 "tool kwarg 'owner_id' was renamed 'agent_id'; "
                 "restart the MCP adapter on the current SALTMDB version",
             )
+        return tool, kwargs
+
+    def _dispatch_for_caller(
+        self,
+        request_id: str | None,
+        tool: str,
+        kwargs: dict[str, Any],
+        caller_record: _AgentSession | None,
+    ) -> dict[str, Any]:
+        coordinator: Any = self.coordinator
+        if caller_record is not None and caller_record.registration is not None:
+            coordinator = _RegistrationGuardedCoordinator(
+                self.coordinator, caller_record.registration
+            )
+        try:
+            result = dispatch_tool(tool, kwargs, coordinator)
+            response = protocol.build_ok_response(request_id, result)
+        except _RegistrationFailedError:
+            response = protocol.build_error_response(
+                request_id,
+                protocol.CALLER_SESSION_INVALID,
+                "caller session registration failed or was cancelled",
+            )
+        finally:
+            self._release_caller_lease(caller_record)
+        return response
+
+    def _handle_tool_call(
+        self,
+        request_id: str | None,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Dispatch a tool_call RPC method."""
+        validated = self._validate_tool_call(request_id, params)
+        if isinstance(validated, dict):
+            return validated
+        tool, kwargs = validated
         caller_record, validation_error = self._validate_caller_session(request_id, params)
         if validation_error is not None:
             return validation_error
@@ -560,11 +694,7 @@ class _DaemonState:
 
             received_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
             self.touch_agent_session(caller_record.agent_session_id, received_at)
-        try:
-            result = dispatch_tool(tool, kwargs, self.coordinator)
-            return protocol.build_ok_response(request_id, result)
-        finally:
-            self._release_caller_lease(caller_record)
+        return self._dispatch_for_caller(request_id, tool, kwargs, caller_record)
 
     def _handle_run_librarian(
         self, request_id: str | None, params: dict[str, Any]
@@ -719,10 +849,8 @@ class _RpcRequestHandler(socketserver.BaseRequestHandler):
                     return
                 response = state.handle_request(request, session_id=session_id)
                 if request.get("method") == "goodbye" and response.get("ok"):
-                    # Persist the definitive lifecycle transition before acknowledging goodbye.
-                    # A client is allowed to exit immediately after receiving this response, so
-                    # sending it first would make the supposedly synchronous close observable as
-                    # merely best effort.
+                    # Queue the close write, bounded by DAEMON_BEST_EFFORT_WRITE_WAIT_S. If the
+                    # writer is stalled, the close stays queued and any late failure is logged.
                     try:
                         state.close_agent_session(session_id)
                     except Exception as exc:
