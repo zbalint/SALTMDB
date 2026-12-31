@@ -141,9 +141,20 @@ def test_main_viewer_status_reports_configured_port(tmp_path):
 def test_main_starts_probe_thread_before_durable_services():
     order = []
 
+    class FakeMonitor:
+        def __init__(self):
+            self.start_count = 0
+
+        def start(self):
+            self.start_count += 1
+
+    created_states = []
+
     class FakeState:
         def __init__(self, *_args):
             self.service_port = None
+            self.slow_calls = FakeMonitor()
+            created_states.append(self)
 
         def _acquire_inflight(self):
             return False
@@ -159,10 +170,6 @@ def test_main_starts_probe_thread_before_durable_services():
 
         def serve_forever(self):
             raise KeyboardInterrupt
-
-    class FakeMonitor:
-        def start(self):
-            pass
 
     def fake_probe_thread(_probe_sock, _state):
         order.append("probe")
@@ -197,6 +204,8 @@ def test_main_starts_probe_thread_before_durable_services():
         server.main()
 
     assert order == ["probe", "durable"]
+    assert len(created_states) == 1
+    assert created_states[0].slow_calls.start_count == 1
 
 
 @pytest.mark.parametrize("occupied", ["guard", "probe", "viewer"])

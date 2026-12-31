@@ -7,6 +7,7 @@ runs (daemon/client.py's ensure_daemon_running()).
 """
 
 import argparse
+import functools
 import hmac
 import logging
 import os
@@ -33,12 +34,48 @@ from saltmdb.daemon.db_write_coordinator import (
     settle_best_effort,
 )
 from saltmdb.daemon.embed_stall_monitor import EmbedStallMonitor
+from saltmdb.daemon.slow_call_monitor import SlowCallMonitor
 from saltmdb.db.schema import init_db
 from saltmdb.utils.process_memory import format_process_memory
 
 logger = logging.getLogger(__name__)
 _DAEMON_SHUTTING_DOWN_MESSAGE = "daemon is shutting down"
 _DATABASE_WRITER_UNAVAILABLE_MESSAGE = "database writer unavailable"
+_TRACKED_RPC_METHODS = frozenset(
+    {
+        "hello",
+        "goodbye",
+        "ping",
+        "viewer_status",
+        "run_librarian_now",
+        "run_backfill_chunk_embeddings_now",
+        "create_snapshot_now",
+    }
+)
+
+
+def _tracked_rpc(fn):
+    @functools.wraps(fn)
+    def _wrapped(
+        self: "_DaemonState", request: dict[str, Any], session_id: int | None = None
+    ) -> dict[str, Any]:
+        with self.slow_calls.track(_rpc_label(request)):
+            return fn(self, request, session_id=session_id)
+
+    return _wrapped
+
+
+def _rpc_label(request: dict[str, Any]) -> str:
+    if not isinstance(request, dict):
+        return "other"
+    method = request.get("method")
+    if not isinstance(method, str):
+        return "other"
+    if method == "tool_call":
+        params = request.get("params")
+        tool = params.get("tool") if isinstance(params, dict) else None
+        return f"tool_call:{tool}" if isinstance(tool, str) and tool in DISPATCH_TABLE else "other"
+    return method if method in _TRACKED_RPC_METHODS else "other"
 
 
 class _RegistrationFailedError(RuntimeError):
@@ -130,6 +167,7 @@ class _DaemonState:
         self.coordinator: DbWriteCoordinator | None = None
         self.embedding_scheduler: "EmbedJobScheduler | None" = None
         self.embedding_recovery_stop: threading.Event = threading.Event()
+        self.slow_calls = SlowCallMonitor()
 
     def viewer_snapshot(self) -> dict[str, Any]:
         """Return the daemon-owned fields safe to expose to the local Viewer."""
@@ -351,6 +389,7 @@ class _DaemonState:
             "service_port": self.service_port,
         }
 
+    @_tracked_rpc
     def handle_request(  # noqa: PLR0911, PLR0912 -- flat method router, one branch per RPC method
         self, request: dict[str, Any], session_id: int | None = None
     ) -> dict[str, Any]:
@@ -1240,6 +1279,14 @@ def _start_probe_thread(probe_sock: socket.socket, state: _DaemonState) -> None:
     probe_thread.start()
 
 
+def _start_daemon_monitors(state: _DaemonState, stall_monitor: EmbedStallMonitor) -> None:
+    # H6: periodic stale-pending visibility. Deliberately no monitor-owned termination path: the
+    # existing grace shutdown already handles a genuinely idle daemon, while terminating a daemon
+    # with a live session needs an explicit future lifecycle policy.
+    stall_monitor.start()
+    state.slow_calls.start()
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="saltmdb-daemon")
     parser.add_argument(
@@ -1364,10 +1411,7 @@ def main() -> None:
     watcher_thread = threading.Thread(target=_shutdown_watcher, daemon=True)
     watcher_thread.start()
 
-    # H6: periodic stale-pending visibility. Deliberately no monitor-owned termination path: the
-    # existing grace shutdown already handles a genuinely idle daemon, while terminating a daemon
-    # with a live session needs an explicit future lifecycle policy.
-    stall_monitor.start()
+    _start_daemon_monitors(state, stall_monitor)
 
     state.set_shutdown_callback(_request_shutdown)
     state.start_initial_grace_period()
