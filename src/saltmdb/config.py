@@ -689,6 +689,11 @@ DAEMON_RPC_CALL_TIMEOUT_S = 60.0  # generous for a cold embedding-model load or 
 DAEMON_BEST_EFFORT_WRITE_WAIT_S = 2.0
 # Threshold above which a slow DB writer job or long caller wait logs a WARNING (D5).
 DAEMON_SLOW_WRITE_LOG_S = 5.0
+# Slow-call visibility (daemon/slow_call_monitor.py): elapsed times at which a still-running RPC
+# call is reported with its stack, and the duration above which a finished call is reported.
+DAEMON_SLOW_CALL_REPORT_S = (10.0, 30.0, 55.0)  # 55 s is just before DAEMON_RPC_CALL_TIMEOUT_S
+DAEMON_SLOW_CALL_LOG_S = 5.0
+DAEMON_SLOW_CALL_TICK_S = 1.0
 
 # Probe-port identify responder (daemon/server.py): ordinary hygiene bounds, not safety-critical
 # (the probe port is not the ownership-arbitration mechanism -- that's the election guard alone).
