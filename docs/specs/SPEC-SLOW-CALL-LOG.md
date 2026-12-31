@@ -156,3 +156,18 @@ Run tests with an empty `HOME` (some tests reach the default database path).
 4. CodeScene adds no new finding: the developer runs `cs delta` (uncommitted changes) and
    `cs check` on each new file; the architect runs `cs delta develop HEAD` after committing.
 5. Mutation check in a scratch copy: break each behaviour in item 1 and name the test that fails.
+
+## Amendment 1
+
+1. **Replaces the `_route_request` bullet of §4.** Renaming the router makes CodeScene report its
+   two existing findings as new ones, and the change must add none. `handle_request` keeps its name,
+   body, signature and `noqa` line. A module-level decorator `_tracked_rpc` in `server.py` wraps
+   it: the wrapper (`functools.wraps`, same signature) calls the undecorated function inside
+   `self.slow_calls.track(_rpc_label(request))` and returns its result. No `_route_request` remains.
+2. **§4, `main()`.** Starting both monitors through `_start_daemon_monitors(state, stall_monitor)`
+   is accepted: the direct call would pass ruff's statement limit.
+3. **§7 item 1, one more test.** With a tracked thread blocked more than 30 frames deep, the
+   in-flight record holds exactly 30 stack lines, the innermost ones.
+4. **§7 item 4.** `cs delta` shows no `introduced` finding. The existing
+   `Lines of Code in a Single File` finding of `server.py` grows by the added lines; that is
+   accepted.
